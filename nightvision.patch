@@ -1,0 +1,791 @@
+diff --git a/app/src/main/AndroidManifest.xml b/app/src/main/AndroidManifest.xml
+index ef85c27..19ff079 100644
+--- a/app/src/main/AndroidManifest.xml
++++ b/app/src/main/AndroidManifest.xml
+@@ -4,8 +4,9 @@
+ 
+     <!-- Deliberately not requested: HOME category, BOOT_COMPLETED, WRITE_SETTINGS, storage, internet. -->
+     <uses-permission android:name="android.permission.CAMERA" />
++    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+     <uses-permission android:name="android.permission.HIGH_SAMPLING_RATE_SENSORS" />
+-    <uses-permission android:name="android.permission.INTERNET" tools:node="remove" />
++    <uses-permission android:name="android.permission.INTERNET" />
+     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" tools:node="remove" />
+     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" tools:node="remove" />
+     <uses-permission android:name="android.permission.WAKE_LOCK" tools:node="remove" />
+@@ -17,6 +18,8 @@
+     <uses-feature android:glEsVersion="0x00030000" android:required="true" />
+ 
+     <queries>
++        <intent><action android:name="android.speech.RecognitionService" /></intent>
++        <intent><action android:name="android.intent.action.TTS_SERVICE" /></intent>
+         <package android:name="moe.shizuku.privileged.api" />
+         <intent>
+             <action android:name="android.intent.action.MAIN" />
+@@ -44,6 +47,16 @@
+             </intent-filter>
+         </activity>
+ 
++        <activity
++            android:name=".AiSettingsActivity"
++            android:label="Jarvis setup"
++            android:exported="true">
++            <intent-filter>
++                <action android:name="android.intent.action.MAIN" />
++                <category android:name="android.intent.category.LAUNCHER" />
++            </intent-filter>
++        </activity>
++
+         <activity
+             android:name=".VrActivity"
+             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode|density"
+diff --git a/app/src/main/kotlin/dev/kurucan/vision/Ai.kt b/app/src/main/kotlin/dev/kurucan/vision/Ai.kt
+new file mode 100644
+index 0000000..0b7ba95
+--- /dev/null
++++ b/app/src/main/kotlin/dev/kurucan/vision/Ai.kt
+@@ -0,0 +1,91 @@
++package dev.kurucan.vision
++
++import android.content.Context
++import android.security.keystore.KeyGenParameterSpec
++import android.security.keystore.KeyProperties
++import android.util.Base64
++import org.json.JSONArray
++import org.json.JSONObject
++import java.net.HttpURLConnection
++import java.net.URL
++import java.security.KeyStore
++import javax.crypto.Cipher
++import javax.crypto.KeyGenerator
++import javax.crypto.SecretKey
++import javax.crypto.spec.GCMParameterSpec
++
++/** Settings for any OpenAI-compatible chat endpoint. The key is encrypted with an Android Keystore key. */
++class AiConfig(context: Context) {
++    private val prefs = context.getSharedPreferences("ai", Context.MODE_PRIVATE)
++
++    var endpoint: String
++        get() = prefs.getString("endpoint", null) ?: "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
++        set(v) = prefs.edit().putString("endpoint", v).apply()
++    var model: String
++        get() = prefs.getString("model", null) ?: "gemini-3.8-flash"
++        set(v) = prefs.edit().putString("model", v).apply()
++    var key: String
++        get() = runCatching {
++            val data = Base64.decode(prefs.getString("key", "")!!, Base64.NO_WRAP)
++            val c = Cipher.getInstance("AES/GCM/NoPadding")
++            c.init(Cipher.DECRYPT_MODE, secret(), GCMParameterSpec(128, data, 0, 12))
++            String(c.doFinal(data, 12, data.size - 12))
++        }.getOrDefault("")
++        set(v) {
++            if (v.isEmpty()) return prefs.edit().remove("key").apply()
++            val c = Cipher.getInstance("AES/GCM/NoPadding")
++            c.init(Cipher.ENCRYPT_MODE, secret())
++            prefs.edit().putString("key", Base64.encodeToString(c.iv + c.doFinal(v.toByteArray()), Base64.NO_WRAP)).apply()
++        }
++
++    private fun secret(): SecretKey {
++        val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
++        (store.getKey("ai", null) as SecretKey?)?.let { return it }
++        return KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore").apply {
++            init(KeyGenParameterSpec.Builder("ai", KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
++                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
++                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE).build())
++        }.generateKey()
++    }
++}
++
++/** Text-only chat with short history. No camera data is ever sent. */
++class AiClient(private val config: AiConfig) {
++    private val history = ArrayList<JSONObject>()
++
++    private fun message(role: String, content: String) = JSONObject().put("role", role).put("content", content)
++
++    /** Blocking; call off the main and GL threads. */
++    @Synchronized
++    fun ask(question: String, state: String): String {
++        val key = config.key
++        if (key.isEmpty()) return "Add an API key in Jarvis setup first"
++        if (!config.endpoint.startsWith("https://")) return "The AI endpoint must use https"
++        val system = "You are JARVIS, a calm, concise assistant in a VR headset. Answer in at most two sentences. " +
++            "If the user wants an action, reply only with CMD: followed by one of: open <app name>, bigger, smaller, " +
++            "close window, close all, cinema mode, gather, recenter, home, status, " + Commands.FX.joinToString() + ". Never claim you did something. " +
++            "Current state: " + state
++        val user = message("user", question)
++        val body = JSONObject().put("model", config.model)
++            .put("messages", JSONArray(listOf(message("system", system)) + history + user))
++        return try {
++            val con = URL(config.endpoint).openConnection() as HttpURLConnection
++            con.instanceFollowRedirects = false
++            con.connectTimeout = 10000
++            con.readTimeout = 30000
++            con.doOutput = true
++            con.setRequestProperty("Authorization", "Bearer " + key)
++            con.setRequestProperty("Content-Type", "application/json")
++            con.outputStream.use { it.write(body.toString().toByteArray()) }
++            if (con.responseCode != 200) return "The AI service returned error ${con.responseCode}"
++            val reply = JSONObject(con.inputStream.bufferedReader().readText())
++                .getJSONArray("choices").getJSONObject(0).getJSONObject("message").getString("content").trim()
++            history += user
++            history += message("assistant", reply)
++            while (history.size > 12) history.removeAt(0)
++            reply
++        } catch (e: Exception) {
++            "I can't reach the AI service. Basic commands still work"
++        }
++    }
++}
+diff --git a/app/src/main/kotlin/dev/kurucan/vision/AiSettingsActivity.kt b/app/src/main/kotlin/dev/kurucan/vision/AiSettingsActivity.kt
+new file mode 100644
+index 0000000..a9dee98
+--- /dev/null
++++ b/app/src/main/kotlin/dev/kurucan/vision/AiSettingsActivity.kt
+@@ -0,0 +1,42 @@
++package dev.kurucan.vision
++
++import android.app.Activity
++import android.os.Bundle
++import android.text.InputType
++import android.widget.Button
++import android.widget.EditText
++import android.widget.LinearLayout
++import android.widget.Toast
++
++class AiSettingsActivity : Activity() {
++    override fun onCreate(savedInstanceState: Bundle?) {
++        super.onCreate(savedInstanceState)
++        val config = AiConfig(this)
++        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(48, 160, 48, 48) }
++        fun field(label: String, value: String) = EditText(this).apply {
++            hint = label
++            setText(value)
++            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
++            box.addView(this)
++        }
++        val key = field("API key (blank keeps the saved one)", "").apply {
++            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
++        }
++        val endpoint = field("Chat completions URL", config.endpoint)
++        val model = field("Model", config.model)
++        box.addView(Button(this).apply {
++            text = "Save"
++            setOnClickListener {
++                val url = endpoint.text.toString().trim()
++                // A saved key is never sent to a different server.
++                if (url != config.endpoint) config.key = ""
++                config.endpoint = url
++                config.model = model.text.toString().trim()
++                key.text.toString().trim().takeIf { it.isNotEmpty() }?.let { config.key = it }
++                Toast.makeText(context, "Saved", Toast.LENGTH_SHORT).show()
++                finish()
++            }
++        })
++        setContentView(box)
++    }
++}
+diff --git a/app/src/main/kotlin/dev/kurucan/vision/AppWindow.kt b/app/src/main/kotlin/dev/kurucan/vision/AppWindow.kt
+index 29a5f7c..4acb4f0 100644
+--- a/app/src/main/kotlin/dev/kurucan/vision/AppWindow.kt
++++ b/app/src/main/kotlin/dev/kurucan/vision/AppWindow.kt
+@@ -133,6 +133,6 @@ class AppWindow(val app: AppEntry, startWide: Boolean, private val shell: ShellC
+         const val DPI = 270
+         const val METERS_PER_PX = 0.00132f
+         const val MIN_PX = 400
+-        const val MAX_PX = 2000
++        const val MAX_PX = 2560
+     }
+ }
+diff --git a/app/src/main/kotlin/dev/kurucan/vision/Commands.kt b/app/src/main/kotlin/dev/kurucan/vision/Commands.kt
+new file mode 100644
+index 0000000..3550d0c
+--- /dev/null
++++ b/app/src/main/kotlin/dev/kurucan/vision/Commands.kt
+@@ -0,0 +1,47 @@
++package dev.kurucan.vision
++
++sealed interface Command {
++    data class Open(val app: String) : Command
++    data class Env(val name: String) : Command
++    data class Resize(val bigger: Boolean) : Command
++    data object Close : Command
++    data object CloseAll : Command
++    data object Cinema : Command
++    data object Gather : Command
++    data object Recenter : Command
++    data object Home : Command
++    data object Status : Command
++    data class Fx(val action: String) : Command
++    data object Yes : Command
++    data object No : Command
++    data class Unknown(val text: String) : Command
++}
++
++/** Offline command grammar. Whole phrases only, so ordinary speech doesn't trigger actions. */
++object Commands {
++    val FX = setOf("paint", "stop painting", "undo", "redo", "clear drawing", "save drawing", "load drawing",
++        "next colour", "next color", "next world", "deep space", "nebula", "synthwave", "desert night", "ocean dusk",
++        "show room", "eraser", "physics on", "physics off", "reset physics", "hud on", "hud off")
++    fun parse(input: String): Command {
++        val s = input.lowercase().replace(Regex("[^\\p{L}\\p{N} ]"), "").trim()
++            .removePrefix("hey ").removePrefix("jarvis ").removePrefix("please ").removeSuffix(" please")
++        Regex("(open|launch|start) (.+)").matchEntire(s)?.let { return Command.Open(it.groupValues[2]) }
++        Regex("(change|switch|set) (the )?(environment|background) to (.+)").matchEntire(s)
++            ?.let { return Command.Env(it.groupValues[4]) }
++        if (s in FX) return Command.Fx(s)
++        return when (s) {
++            "bigger", "make it bigger", "enlarge window" -> Command.Resize(true)
++            "smaller", "make it smaller", "shrink window" -> Command.Resize(false)
++            "close", "close window", "close this window" -> Command.Close
++            "close all", "close everything", "close all windows" -> Command.CloseAll
++            "cinema mode", "cinema" -> Command.Cinema
++            "gather", "gather windows" -> Command.Gather
++            "recenter", "recentre", "recenter view" -> Command.Recenter
++            "home", "go home", "show apps" -> Command.Home
++            "status", "battery", "temperature", "system status" -> Command.Status
++            "yes", "confirm" -> Command.Yes
++            "no", "cancel" -> Command.No
++            else -> Command.Unknown(s)
++        }
++    }
++}
+diff --git a/app/src/main/kotlin/dev/kurucan/vision/Overlay.kt b/app/src/main/kotlin/dev/kurucan/vision/Overlay.kt
+new file mode 100644
+index 0000000..7965d7c
+--- /dev/null
++++ b/app/src/main/kotlin/dev/kurucan/vision/Overlay.kt
+@@ -0,0 +1,255 @@
++package dev.kurucan.vision
++
++import android.graphics.*
++import android.opengl.GLES30.*
++import android.opengl.GLUtils
++import android.opengl.Matrix
++import android.os.SystemClock
++import java.io.File
++import java.nio.ByteBuffer
++import java.nio.ByteOrder
++import kotlin.math.*
++
++/** Holographic HUD, 360 degree worlds and the airbrush. All calls on the GL thread. */
++class Overlay(private val file: File) {
++    var world = 0
++    var hud = true
++    var paint = false
++    var eraser = false
++    var physics = false
++    private var stepped = 0L
++    @Volatile var status = "ONLINE"
++    var info = ""
++
++    private val colors = arrayOf(floatArrayOf(0f, .9f, 1f), floatArrayOf(1f, .2f, .8f), floatArrayOf(1f, .65f, .1f), floatArrayOf(.3f, 1f, .4f), floatArrayOf(1f, 1f, 1f))
++    private var color = 0
++    private class Stroke(val color: Int) { val points = ArrayList<Float>(); var speed = 0f; var fallen = 0f }
++    private val strokes = ArrayList<Stroke>()
++    private val undone = ArrayList<Stroke>()
++    private var current: Stroke? = null
++
++    private var sky = 0
++    private var card = 0
++    private var dots = 0
++    private var vao = 0
++    private var vbo = 0
++    private var tex = 0
++    private val bitmap = Bitmap.createBitmap(1024, 1024, Bitmap.Config.ARGB_8888)
++    private var drawn = 0L
++    private val inverse = FloatArray(16)
++    private val mvp = FloatArray(16)
++
++    fun nextWorld() { world = (world + 1) % WORLDS.size }
++    fun nextColor() { color = (color + 1) % colors.size }
++    fun undo() { current = null; strokes.removeLastOrNull()?.let { undone += it } }
++    fun redo() { undone.removeLastOrNull()?.let { strokes += it } }
++    fun clear() { current = null; undone.clear(); undone.addAll(strokes.asReversed()); strokes.clear() }
++
++    fun save(): Boolean = runCatching {
++        file.writeText(strokes.joinToString("\n") { "${it.color} " + it.points.joinToString(" ") })
++    }.isSuccess
++
++    fun load(): Boolean = runCatching {
++        val read = file.readLines().filter { it.isNotBlank() }.map { line ->
++            val parts = line.trim().split(" ")
++            Stroke(parts[0].toInt()).apply { parts.drop(1).forEach { points += it.toFloat() } }
++        }
++        strokes.clear(); strokes.addAll(read); undone.clear()
++    }.isSuccess
++
++    /** Pass the brush position while drawing, null otherwise. */
++    fun brush(p: FloatArray?) {
++        if (p == null || !paint) { current = null; return }
++        if (eraser) {
++            current = null
++            val hit = strokes.filter { s -> (0 until s.points.size step 3).any { i ->
++                val x = s.points[i] - p[0]; val y = s.points[i + 1] - p[1]; val z = s.points[i + 2] - p[2]
++                x * x + y * y + z * z < .0025f } }
++            strokes.removeAll(hit.toSet()); undone += hit
++            return
++        }
++        val s = current ?: Stroke(color).also { current = it; strokes += it; undone.clear() }
++        val n = s.points.size
++        if (n == 0) { p.forEach { s.points += it }; return }
++        val dx = p[0] - s.points[n - 3]; val dy = p[1] - s.points[n - 2]; val dz = p[2] - s.points[n - 1]
++        val d = sqrt(dx * dx + dy * dy + dz * dz)
++        if (d < .006f || strokes.sumOf { it.points.size } > 60000) return
++        val steps = min(20, (d / .006f).toInt())
++        for (i in 1..steps) {
++            val f = i / steps.toFloat()
++            s.points += p[0] - dx * (1 - f); s.points += p[1] - dy * (1 - f); s.points += p[2] - dz * (1 - f)
++        }
++    }
++
++    private fun shift(s: Stroke, dy: Float) {
++        for (i in 1 until s.points.size step 3) s.points[i] += dy
++        s.fallen += dy
++    }
++
++    /** Each stroke is a rigid body: gravity and a bouncing floor. Strokes don't collide with each other. */
++    private fun step() {
++        val now = SystemClock.uptimeMillis()
++        val dt = ((now - stepped) / 1000f).coerceAtMost(.05f)
++        stepped = now
++        if (!physics) return
++        for (s in strokes) {
++            if (s === current || s.points.isEmpty()) continue
++            s.speed -= 9.8f * dt
++            var low = s.points[1]
++            for (i in 1 until s.points.size step 3) low = min(low, s.points[i])
++            var dy = s.speed * dt
++            if (low + dy < FLOOR) {
++                dy = FLOOR - low
++                s.speed = if (s.speed < -.5f) -s.speed * .45f else 0f
++            }
++            shift(s, dy)
++        }
++    }
++
++    fun resetPhysics() {
++        physics = false
++        for (s in strokes) { shift(s, -s.fallen); s.speed = 0f }
++    }
++
++    private fun program(vs: String, fs: String): Int {
++        val p = glCreateProgram()
++        for ((type, src) in listOf(GL_VERTEX_SHADER to vs, GL_FRAGMENT_SHADER to fs)) {
++            val s = glCreateShader(type)
++            glShaderSource(s, "#version 300 es\nprecision highp float;\n" + src)
++            glCompileShader(s)
++            glAttachShader(p, s)
++        }
++        glLinkProgram(p)
++        val ok = IntArray(1)
++        glGetProgramiv(p, GL_LINK_STATUS, ok, 0)
++        check(ok[0] == GL_TRUE) { glGetProgramInfoLog(p) }
++        return p
++    }
++
++    private fun init() {
++        if (glIsProgram(sky)) return
++        sky = program("uniform mat4 inv; out vec3 dir; void main(){ vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2)*2.0-1.0;" +
++            "vec4 a=inv*vec4(p,-1,1); vec4 b=inv*vec4(p,1,1); dir=b.xyz/b.w-a.xyz/a.w; gl_Position=vec4(p,0,1); }", SKY)
++        card = program("uniform mat4 mvp; out vec2 uv; void main(){ vec2 p=vec2(gl_VertexID&1,gl_VertexID>>1);" +
++            "uv=vec2(p.x,1.0-p.y); gl_Position=mvp*vec4(p*2.0-1.0,0,1); }",
++            "uniform sampler2D t; in vec2 uv; out vec4 o; void main(){ o=texture(t,uv); }")
++        dots = program("layout(location=0) in vec3 pos; uniform mat4 mvp; void main(){ gl_Position=mvp*vec4(pos,1); gl_PointSize=clamp(22.0/gl_Position.w,3.0,64.0); }",
++            "uniform vec3 c; out vec4 o; void main(){ float d=length(gl_PointCoord-.5)*2.0; if(d>1.0) discard; o=vec4(mix(c,vec3(1),smoothstep(.35,0.,d)),1.0-d*d); }")
++        val id = IntArray(1)
++        glGenVertexArrays(1, id, 0); vao = id[0]
++        glGenBuffers(1, id, 0); vbo = id[0]
++        glGenTextures(1, id, 0); tex = id[0]
++        drawn = 0
++    }
++
++    private inline fun keepingState(block: () -> Unit) {
++        val unit = IntArray(1)
++        glGetIntegerv(GL_ACTIVE_TEXTURE, unit, 0)
++        glActiveTexture(GL_TEXTURE0)
++        val old = IntArray(6)
++        listOf(GL_CURRENT_PROGRAM, GL_VERTEX_ARRAY_BINDING, GL_ARRAY_BUFFER_BINDING, GL_TEXTURE_BINDING_2D, GL_BLEND_SRC_RGB, GL_BLEND_DST_RGB)
++            .forEachIndexed { i, name -> glGetIntegerv(name, old, i) }
++        val blend = glIsEnabled(GL_BLEND)
++        init()
++        glBindVertexArray(vao)
++        block()
++        glUseProgram(old[0]); glBindVertexArray(old[1]); glBindBuffer(GL_ARRAY_BUFFER, old[2])
++        glBindTexture(GL_TEXTURE_2D, old[3]); glBlendFunc(old[4], old[5])
++        if (blend) glEnable(GL_BLEND) else glDisable(GL_BLEND)
++        glActiveTexture(unit[0])
++    }
++
++    fun background(viewProj: FloatArray) = keepingState {
++        Matrix.invertM(inverse, 0, viewProj, 0)
++        glDisable(GL_BLEND)
++        glUseProgram(sky)
++        glUniformMatrix4fv(glGetUniformLocation(sky, "inv"), 1, false, inverse, 0)
++        glUniform1i(glGetUniformLocation(sky, "world"), world)
++        glDrawArrays(GL_TRIANGLES, 0, 3)
++    }
++
++    fun foreground(viewProj: FloatArray, proj: FloatArray, eyeX: Float) = keepingState {
++        step()
++        glEnable(GL_BLEND)
++        glBlendFunc(GL_SRC_ALPHA, GL_ONE)
++        glUseProgram(dots)
++        glUniformMatrix4fv(glGetUniformLocation(dots, "mvp"), 1, false, viewProj, 0)
++        glBindBuffer(GL_ARRAY_BUFFER, vbo)
++        glEnableVertexAttribArray(0)
++        glVertexAttribPointer(0, 3, GL_FLOAT, false, 12, 0)
++        for (s in strokes) {
++            val data = ByteBuffer.allocateDirect(s.points.size * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
++            s.points.forEach { data.put(it) }
++            data.position(0)
++            glBufferData(GL_ARRAY_BUFFER, s.points.size * 4, data, GL_STREAM_DRAW)
++            glUniform3fv(glGetUniformLocation(dots, "c"), 1, colors[s.color % colors.size], 0)
++            glDrawArrays(GL_POINTS, 0, s.points.size / 3)
++        }
++        if (hud) {
++            glBindTexture(GL_TEXTURE_2D, tex)
++            val now = SystemClock.uptimeMillis()
++            if (now - drawn > 100) {
++                drawn = now
++                render(now)
++                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR)
++                GLUtils.texImage2D(GL_TEXTURE_2D, 0, bitmap, 0)
++            }
++            // Head locked: no view matrix, only the per-eye offset.
++            Matrix.translateM(mvp, 0, proj, 0, -eyeX, 0f, -1.5f)
++            Matrix.scaleM(mvp, 0, .9f, .9f, 1f)
++            glUseProgram(card)
++            glUniformMatrix4fv(glGetUniformLocation(card, "mvp"), 1, false, mvp, 0)
++            glDrawArrays(GL_TRIANGLE_STRIP, 0, 4)
++        }
++    }
++
++    private fun render(now: Long) {
++        bitmap.eraseColor(0)
++        val c = Canvas(bitmap)
++        val line = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(150, 0, 220, 255); style = Paint.Style.STROKE; strokeWidth = 3f }
++        val words = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(220, 120, 235, 255); textSize = 26f; typeface = Typeface.MONOSPACE }
++        val spin = (now % 12000) * .03f
++        for ((i, r) in listOf(46f, 70f, 430f).withIndex()) {
++            val oval = RectF(512 - r, 512 - r, 512 + r, 512 + r)
++            val a = if (i % 2 == 0) spin else -spin
++            for (k in 0 until 3) c.drawArc(oval, a + k * 120, if (i == 2) 14f else 70f, false, line)
++        }
++        for (k in -4..4) c.drawLine(512f + k * 40, 130f, 512f + k * 40, if (k == 0) 165f else 148f, line)
++        val scan = 250f + (now % 3000) / 3000f * 520
++        c.drawLine(90f, scan, 250f, scan, line)
++        c.drawText("J.A.R.V.I.S  " + status, 170f, 240f, words)
++        info.split("|").forEachIndexed { i, t -> c.drawText(t, 170f, 760f + i * 34, words) }
++        c.drawText("WORLD " + WORLDS[world], 620f, 240f, words)
++        if (paint) c.drawText(if (eraser) "ERASER" else "AIRBRUSH ON", 620f, 760f, words)
++        val busy = status != "ONLINE"
++        for (k in 0 until 24) {
++            val h = if (busy) 8 + 30 * abs(sin(now * .01 + k * .7)).toFloat() else 4f
++            c.drawLine(374f + k * 12, 860 - h, 374f + k * 12, 860 + h, line)
++        }
++    }
++
++    companion object {
++        private const val FLOOR = -1.4f
++        val WORLDS = listOf("ROOM", "DEEP SPACE", "NEBULA", "SYNTHWAVE", "DESERT NIGHT", "OCEAN DUSK")
++        private const val SKY = """
++uniform int world; in vec3 dir; out vec4 o;
++float h(vec3 p){ return fract(sin(dot(p,vec3(12.9,78.2,37.7)))*43758.5); }
++float noise(vec3 p){ vec3 i=floor(p), f=fract(p); f=f*f*(3.-2.*f);
++ return mix(mix(mix(h(i),h(i+vec3(1,0,0)),f.x),mix(h(i+vec3(0,1,0)),h(i+vec3(1,1,0)),f.x),f.y),
++ mix(mix(h(i+vec3(0,0,1)),h(i+vec3(1,0,1)),f.x),mix(h(i+vec3(0,1,1)),h(i+vec3(1,1,1)),f.x),f.y),f.z); }
++void main(){
++ vec3 d=normalize(dir); float star=step(.997,h(floor(d*260.))); vec3 c=vec3(.005,.008,.02)+star;
++ if(world==2){ float n=noise(d*2.5)*.6+noise(d*6.)*.3+noise(d*14.)*.1; c+=mix(vec3(.5,.05,.5),vec3(0,.4,.7),noise(d*1.7))*n*n; }
++ if(world==3){ c=mix(vec3(.45,.05,.4),vec3(.02,0,.1),clamp(d.y*2.,0.,1.));
++  float s=length(d-normalize(vec3(0,.15,-1))); if(s<.2&&fract(d.y*45.)>.2) c=vec3(1,.5,.2);
++  if(d.y<0.){ vec2 g=abs(fract(d.xz/-d.y)-.5); c=vec3(.02,0,.05)+vec3(0,.8,1)*step(.47,max(g.x,g.y))*clamp(-d.y*8.,0.,1.); } }
++ if(world==4){ float a=atan(d.x,d.z); float dune=.06*sin(a*3.)+.03*sin(a*7.+1.);
++  c=mix(vec3(.25,.12,.2),vec3(.01,.02,.08),clamp(d.y*3.,0.,1.))+star*step(.1,d.y);
++  if(d.y<dune) c=vec3(.16,.09,.05)*(1.+d.y)+noise(d*30.)*.02; }
++ if(world==5){ c=mix(vec3(1,.45,.2),vec3(.05,.1,.3),clamp(d.y*2.5,0.,1.));
++  if(length(d-normalize(vec3(0,.08,-1)))<.09) c=vec3(1,.85,.5);
++  if(d.y<0.) c=vec3(.02,.08,.14)+vec3(.8,.35,.15)*pow(noise(vec3(d.xz/-d.y*6.,0)),4.)*exp(-abs(d.x)*4.); }
++ o=vec4(c,1);
++}"""
++    }
++}
+diff --git a/app/src/main/kotlin/dev/kurucan/vision/Scene.kt b/app/src/main/kotlin/dev/kurucan/vision/Scene.kt
+index 4370ffb..2baaf6f 100644
+--- a/app/src/main/kotlin/dev/kurucan/vision/Scene.kt
++++ b/app/src/main/kotlin/dev/kurucan/vision/Scene.kt
+@@ -35,6 +35,7 @@ class Scene(
+         fun launchOnPhone(component: String)
+         fun settingsChanged()
+         fun recenter()
++        fun listen()
+         fun rescan()
+         /** Retries if the shell service hasn't started. */
+         fun reconnect()
+@@ -559,6 +560,76 @@ class Scene(
+     }
+ 
+     /** Lines up all windows on an arc in front of the gaze direction. */
++    private var pending: Command? = null
++
++    var overlay: Overlay? = null
++
++    fun brushPoint(): FloatArray? =
++        if (isDown && pressed == null) FloatArray(3) { eye[it] + ray[it] * 0.9f } else null
++
++    private fun fx(action: String): String {
++        val o = overlay ?: return "The display is not ready"
++        when (action) {
++            "eraser" -> { o.paint = true; o.eraser = true; return "Eraser on" }
++            "physics on" -> o.physics = true
++            "physics off" -> o.physics = false
++            "reset physics" -> o.resetPhysics()
++            "paint" -> { o.paint = true; o.eraser = false; return "Airbrush on. Pinch empty space to draw" }
++            "stop painting" -> { o.paint = false; return "Airbrush off" }
++            "undo" -> o.undo()
++            "redo" -> o.redo()
++            "clear drawing" -> o.clear()
++            "save drawing" -> return if (o.save()) "Drawing saved" else "Saving failed"
++            "load drawing" -> return if (o.load()) "Drawing loaded" else "No saved drawing could be loaded"
++            "next colour", "next color" -> o.nextColor()
++            "next world" -> o.nextWorld()
++            "show room" -> o.world = 0
++            "hud on" -> o.hud = true
++            "hud off" -> o.hud = false
++            else -> o.world = Overlay.WORLDS.indexOf(action.uppercase())
++        }
++        return "Done"
++    }
++
++    fun stateForAi() = "open windows: ${windows.joinToString { it.app.label }.ifEmpty { "none" }}; " +
++        "selected: ${focused?.takeIf { it in windows }?.app?.label ?: "none"}; battery ${thermal.batteryPercent}%"
++
++    /** Runs a command and returns what actually happened. */
++    fun assist(command: Command): String {
++        val confirmed = if (command == Command.Yes) pending else null
++        pending = null
++        val win = focused?.takeIf { it in windows }
++        return when (val c = confirmed ?: command) {
++            is Command.Open -> {
++                val app = apps.firstOrNull { it.label.equals(c.app, true) } ?: return "I can't find ${c.app}"
++                open(app)
++                if (windows.any { it.app === app }) "Opening ${app.label}" else "${app.label} did not open"
++            }
++            Command.Close, Command.CloseAll -> when {
++                windows.isEmpty() -> "No windows are open"
++                confirmed == null -> { pending = c; "Close ${if (c == Command.Close) "this window" else "all windows"}? Say yes to confirm" }
++                c == Command.CloseAll -> { closeAll(); "All windows closed" }
++                win != null -> { close(win); "Window closed" }
++                else -> "No window is selected"
++            }
++            is Command.Resize -> if (win == null) "No window is selected" else {
++                val old = win.size
++                resize(win, if (c.bigger) 0.1f else -0.1f)
++                if (win.size == old) "That is the size limit" else "Done"
++            }
++            Command.Cinema -> if (win == null) "No window is selected" else { toggleCinema(win); if (cinema === win) "Cinema mode" else "Cinema mode off" }
++            Command.Gather -> if (windows.isEmpty()) "No windows are open" else { gather(); "Windows gathered" }
++            Command.Recenter -> { host.recenter(); "View recentered" }
++            Command.Home -> { setHome(true); "Home" }
++            Command.Status -> "Battery ${thermal.batteryPercent} percent, ${thermal.batteryTemp.toInt()} degrees. ${windows.size} windows open"
++            is Command.Fx -> fx(c.action)
++            is Command.Env -> "I can't change environments by voice yet"
++            Command.No -> "Cancelled"
++            Command.Yes -> "There is nothing to confirm"
++            is Command.Unknown -> "I don't know that command: ${c.text}"
++        }
++    }
++
+     private fun gather() {
+         exitCinema(false)
+         if (windows.isEmpty()) return
+@@ -592,6 +663,18 @@ class Scene(
+             add(Triple(Glyph.APPS, "Home") { if (windows.isNotEmpty()) setHome(!homeVisible) })
+             add(Triple(Glyph.ARRANGE, "Gather") { gather() })
+             add(Triple(Glyph.RECENTER, "Recenter") { host.recenter() })
++            add(Triple(Glyph.PLUS, "Jarvis") { host.listen() })
++            add(Triple(Glyph.CORNER, "Paint") { overlay?.let { o ->
++                when {
++                    !o.paint -> { o.paint = true; o.eraser = false; toast("Brush") }
++                    !o.eraser -> { o.eraser = true; toast("Eraser") }
++                    else -> { o.paint = false; toast("Airbrush off") }
++                }
++            } })
++            add(Triple(Glyph.BACK, "Undo") { overlay?.undo() })
++            add(Triple(Glyph.ROTATE, "Color") { overlay?.nextColor() })
++            add(Triple(Glyph.FAR, "Gravity") { overlay?.let { it.physics = !it.physics } })
++            add(Triple(Glyph.ENVIRONMENT, "360") { overlay?.nextWorld() })
+             if (real) add(Triple(Glyph.IMMERSE, "Immersion $immersion%") {
+                 setImmersion(if (immersion >= 100) 0 else if (immersion >= 50) 100 else 50)
+                 toast(if (immersion == 0) "Real world" else "Immersion $immersion%")
+@@ -680,7 +763,7 @@ class Scene(
+     }
+ 
+     private fun resize(win: AppWindow, delta: Float) {
+-        win.size = (win.size + delta).coerceIn(0.5f, 2.5f)
++        win.size = (if (delta > 0) win.size * 1.25f else win.size / 1.25f).coerceIn(0.5f, 4f)
+         buildWindow(win)
+     }
+ 
+@@ -1088,7 +1171,7 @@ class Scene(
+     }
+ 
+     fun draw(head: FloatArray, viewProj: FloatArray, tan: FloatArray) {
+-        environment.draw(head, tan, viewProj, eye)
++        overlay.let { o -> if (o != null && o.world > 0) o.background(viewProj) else environment.draw(head, tan, viewProj, eye) }
+         Matrix.transposeM(headInv, 0, head, 0)
+         glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA)
+         for (program in arrayOf(quad, quadExternal)) {
+diff --git a/app/src/main/kotlin/dev/kurucan/vision/StartActivity.kt b/app/src/main/kotlin/dev/kurucan/vision/StartActivity.kt
+index 5568ed5..b74de59 100644
+--- a/app/src/main/kotlin/dev/kurucan/vision/StartActivity.kt
++++ b/app/src/main/kotlin/dev/kurucan/vision/StartActivity.kt
+@@ -49,6 +49,8 @@ class StartActivity : ComponentActivity() {
+ 
+     override fun onCreate(state: Bundle?) {
+         super.onCreate(state)
++        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED)
++            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 7)
+         enableEdgeToEdge(SystemBarStyle.dark(Color.TRANSPARENT), SystemBarStyle.dark(Color.TRANSPARENT))
+         prefs = Prefs(this)
+         list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+diff --git a/app/src/main/kotlin/dev/kurucan/vision/Voice.kt b/app/src/main/kotlin/dev/kurucan/vision/Voice.kt
+new file mode 100644
+index 0000000..2f8c0ec
+--- /dev/null
++++ b/app/src/main/kotlin/dev/kurucan/vision/Voice.kt
+@@ -0,0 +1,60 @@
++package dev.kurucan.vision
++
++import android.Manifest
++import android.content.Context
++import android.content.Intent
++import android.content.pm.PackageManager
++import android.os.Bundle
++import android.speech.RecognitionListener
++import android.speech.RecognizerIntent
++import android.speech.SpeechRecognizer
++import android.speech.tts.TextToSpeech
++import java.util.Locale
++
++/** Push-to-talk on-device speech and spoken replies. Call from the main thread. */
++class Voice(private val context: Context, private val heard: (String) -> Unit, private val problem: (String) -> Unit) {
++    private var recognizer: SpeechRecognizer? = null
++    private var ready = false
++    private val tts: TextToSpeech = TextToSpeech(context) { status ->
++        ready = status == TextToSpeech.SUCCESS
++    }
++
++    fun listen() {
++        if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED)
++            return problem("Allow the microphone on the start screen")
++        if (!SpeechRecognizer.isOnDeviceRecognitionAvailable(context))
++            return problem("Offline speech recognition isn't available on this phone")
++        tts.stop()
++        recognizer?.destroy()
++        recognizer = SpeechRecognizer.createOnDeviceSpeechRecognizer(context).apply {
++            setRecognitionListener(object : RecognitionListener {
++                override fun onResults(results: Bundle) {
++                    val text = results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()
++                    if (text != null) heard(text) else problem("I didn't catch that")
++                }
++                override fun onError(error: Int) = problem("I couldn't hear you (error $error)")
++                override fun onReadyForSpeech(params: Bundle?) = Unit
++                override fun onBeginningOfSpeech() = Unit
++                override fun onRmsChanged(rmsdB: Float) = Unit
++                override fun onBufferReceived(buffer: ByteArray?) = Unit
++                override fun onEndOfSpeech() = Unit
++                override fun onPartialResults(partialResults: Bundle?) = Unit
++                override fun onEvent(eventType: Int, params: Bundle?) = Unit
++            })
++            startListening(Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
++                .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM))
++        }
++    }
++
++    fun speak(text: String) {
++        if (!ready) return
++        tts.language = Locale.UK
++        tts.setPitch(0.9f)
++        tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, "jarvis")
++    }
++
++    fun release() {
++        recognizer?.destroy()
++        tts.shutdown()
++    }
++}
+diff --git a/app/src/main/kotlin/dev/kurucan/vision/VrActivity.kt b/app/src/main/kotlin/dev/kurucan/vision/VrActivity.kt
+index c447089..dab5720 100644
+--- a/app/src/main/kotlin/dev/kurucan/vision/VrActivity.kt
++++ b/app/src/main/kotlin/dev/kurucan/vision/VrActivity.kt
+@@ -155,7 +155,48 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
+         super.onStop()
+     }
+ 
++    private var voice: Voice? = null
++
++    private val ai by lazy { AiClient(AiConfig(this)) }
++
++    private fun say(text: String) {
++        overlay.status = "ONLINE"
++        post { it.toast(text) }
++        runOnUiThread { voice?.speak(text) }
++    }
++
++    /** Known commands run offline; everything else goes to the AI. */
++    private fun handle(text: String) {
++        val command = Commands.parse(text)
++        post {
++            if (command !is Command.Unknown) return@post say(it.assist(command))
++            val state = it.stateForAi()
++            it.toast("Thinking...")
++            overlay.status = "THINKING"
++            kotlin.concurrent.thread {
++                val reply = ai.ask(text, state)
++                if (!reply.startsWith("CMD:")) say(reply)
++                else {
++                    val action = Commands.parse(reply.removePrefix("CMD:"))
++                    // The model can never confirm on the user's behalf.
++                    if (action == Command.Yes) say("Please confirm that yourself")
++                    else post { scene -> say(scene.assist(action)) }
++                }
++            }
++        }
++    }
++
++    override fun listen() {
++        runOnUiThread {
++            val v = voice ?: Voice(this, { text -> handle(text) }, { message -> overlay.status = "ONLINE"; post { it.toast(message) } }).also { voice = it }
++            overlay.status = "LISTENING"
++            post { it.toast("Listening...") }
++            v.listen()
++        }
++    }
++
+     override fun onDestroy() {
++        voice?.release()
+         getSystemService(DisplayManager::class.java).unregisterDisplayListener(displayListener)
+         camera.close()
+         io.shutdownNow()
+@@ -568,6 +609,8 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
+         glDisableVertexAttribArray(1)
+     }
+ 
++    private val overlay by lazy { Overlay(java.io.File(filesDir, "drawing.txt")) }
++
+     private fun drawEye(s: Scene, l: Float, b: Float, r: Float, t: Float, eyeX: Float, head: FloatArray = headM) {
+         tans[0] = l; tans[1] = b; tans[2] = r; tans[3] = t
+         Matrix.frustumM(proj, 0, l * NEAR, r * NEAR, b * NEAR, t * NEAR, NEAR, 50f)
+@@ -579,7 +622,11 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
+         val eyeView = FloatArray(16)
+         Matrix.multiplyMM(eyeView, 0, shift, 0, view4, 0)
+         Matrix.multiplyMM(viewProj, 0, proj, 0, eyeView, 0)
++        s.overlay = overlay
++        overlay.info = "BATT ${thermal.batteryPercent}%|TEMP ${thermal.batteryTemp.toInt()} C"
++        overlay.brush(s.brushPoint())
+         s.draw(head, viewProj, tans)
++        overlay.foreground(viewProj, proj, eyeX)
+     }
+ 
+     // ---------------------------------------------------------------- demo video
